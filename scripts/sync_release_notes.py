@@ -37,7 +37,9 @@ NOTES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "note
 
 
 def gh(*args, raw=False, stdin=None):
-    out = subprocess.run(["gh", "api", *args], check=True, capture_output=True, input=stdin)
+    out = subprocess.run(["gh", "api", *args], capture_output=True, input=stdin)
+    if out.returncode:
+        sys.exit(f"gh api {' '.join(args)} failed: {out.stderr.decode().strip()}")
     return out.stdout if raw else json.loads(out.stdout or b"null")
 
 
