@@ -20,7 +20,7 @@ Usage:
 
 Without --apply it only prints what it would write. A release whose body already has
 notes is left alone unless --force is given. Exits 1 if any release has no notes from
-either source, or its first line has no commit, so CI can flag it.
+either source (or a lookup fails), so CI can flag it; a missing commit only warns.
 Needs the gh CLI, signed in (GH_TOKEN in Actions).
 """
 import argparse
@@ -36,10 +36,14 @@ SPARKLE = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
 NOTES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "notes")
 
 
+class GhError(Exception):
+    pass
+
+
 def gh(*args, raw=False, stdin=None):
     out = subprocess.run(["gh", "api", *args], capture_output=True, input=stdin)
     if out.returncode:
-        sys.exit(f"gh api {' '.join(args)} failed: {out.stderr.decode().strip()}")
+        raise GhError(f"gh api {' '.join(args)} failed: {out.stderr.decode().strip()}")
     return out.stdout if raw else json.loads(out.stdout or b"null")
 
 
@@ -91,41 +95,56 @@ def main():
     ap.add_argument("tags", nargs="*")
     a = ap.parse_args()
 
-    problems = []
-    for rel in releases(a.repo, a.tags):
+    errors, warnings = [], []
+    try:
+        rels = releases(a.repo, a.tags)
+    except GhError as e:
+        sys.exit(str(e))
+    for rel in rels:
         tag = rel["tag_name"]
-        version = tag.lstrip("v")
-        body = (rel.get("body") or "").replace("\r\n", "\n").strip()
-        header, _, rest = body.partition("\n")
-        header = header.strip() or f"OnePane {version}"
-        if "commit" not in header:
-            problems.append(f"{tag}: first line has no commit")
+        try:
+            sync_one(a, rel, tag, errors, warnings)
+        except (GhError, ET.ParseError) as e:
+            errors.append(f"{tag}: {e}")
 
-        override = os.path.join(NOTES_DIR, f"{version}.md")
-        if os.path.exists(override):
-            notes = open(override, encoding="utf-8").read().strip()
-        else:
-            desc = appcast_description(a.repo, rel, version)
-            notes = html_to_markdown(desc, version) if desc else None
-        if not notes:
-            problems.append(f"{tag}: no notes in appcast-mac.xml and no notes/{version}.md")
-            continue
+    in_ci = os.environ.get("GITHUB_ACTIONS")
+    for kind, items in (("error", errors), ("warning", warnings)):
+        for p in items:
+            print(f"::{kind}::{p}" if in_ci else f"{kind.upper()}: {p}", file=sys.stderr)
+    # Only missing notes and failures fail the run; a missing commit is just a warning.
+    return 1 if errors else 0
 
-        new_body = f"{header}\n\n{notes}\n"
-        if rest.strip() and not a.force:
-            print(f"== {tag}: body already has notes, skipped (use --force to replace)")
-            continue
-        if new_body.strip() == body:
-            print(f"== {tag}: up to date")
-            continue
-        print(f"== {tag}: {'updating' if a.apply else 'would write'}\n{new_body}")
-        if a.apply:
-            gh("-X", "PATCH", f"repos/{a.repo}/releases/{rel['id']}", "--input", "-",
-               stdin=json.dumps({"body": new_body}).encode())
 
-    for p in problems:
-        print(f"::warning::{p}" if os.environ.get("GITHUB_ACTIONS") else f"WARNING: {p}", file=sys.stderr)
-    return 1 if problems else 0
+def sync_one(a, rel, tag, errors, warnings):
+    version = tag.lstrip("v")
+    body = (rel.get("body") or "").replace("\r\n", "\n").strip()
+    header, _, rest = body.partition("\n")
+    header = header.strip() or f"OnePane {version}"
+    if "commit" not in header:
+        warnings.append(f"{tag}: first line has no commit")
+    if rest.strip() and not a.force:
+        print(f"== {tag}: body already has notes, skipped (use --force to replace)")
+        return
+
+    override = os.path.join(NOTES_DIR, f"{version}.md")
+    if os.path.exists(override):
+        with open(override, encoding="utf-8") as f:
+            notes = f.read().strip()
+    else:
+        desc = appcast_description(a.repo, rel, version)
+        notes = html_to_markdown(desc, version) if desc else None
+    if not notes:
+        errors.append(f"{tag}: no notes in appcast-mac.xml and no notes/{version}.md")
+        return
+
+    new_body = f"{header}\n\n{notes}\n"
+    if new_body.strip() == body:
+        print(f"== {tag}: up to date")
+        return
+    print(f"== {tag}: {'updating' if a.apply else 'would write'}\n{new_body}")
+    if a.apply:
+        gh("-X", "PATCH", f"repos/{a.repo}/releases/{rel['id']}", "--input", "-",
+           stdin=json.dumps({"body": new_body}).encode())
 
 
 if __name__ == "__main__":
